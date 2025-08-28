@@ -1,0 +1,379 @@
+#include "OrbbecCameraManager.h"
+#include "preprocess.h"
+#include <AsyncLogger.h>
+#include <nvToolsExt.h>
+
+void OrbbecCameraManager::getOrbbecSDKVersion() {
+    std::cout<<"OrbbecSDK Version: "<<ob::Version::getMajor()
+             <<"."<<ob::Version::getMinor()<<"."
+             <<ob::Version::getPatch()<<std::endl;
+
+    std::cout<<"OrbbecSDK stage version: " 
+             <<ob::Version::getStageVersion()<<std::endl;
+}
+
+void OrbbecCameraManager::startDisplay() {
+    if(isDisplayRunning_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    isDisplayRunning_.store(true, std::memory_order_release);
+
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+
+    displayThread_ = std::thread(&OrbbecCameraManager::displayLoop, this);
+}
+
+void OrbbecCameraManager::stopDisplay() {
+    if(!isDisplayRunning_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    isDisplayRunning_.store(false, std::memory_order_release);
+    if(displayThread_.joinable()) {
+        displayThread_.join();
+    }
+    
+    // window_.reset();
+}
+
+void OrbbecCameraManager::displayLoop() {
+
+    LOG_TRACE("threadId: ", std::this_thread::get_id(),
+		" OrbbecCameraManager::displayLoop() is running");
+
+    ob_smpl::CVWindow win("Callback", 640, 360, ob_smpl::ARRANGE_GRID);
+    LOG_TRACE("window size:(640 * 360)");
+
+    while(isDisplayRunning_.load(std::memory_order_acquire) && win.run()) {
+        // LOG_TRACE("isDisplayRunning_ is true and win is running");
+        std::shared_ptr<ob::FrameSet> currentFrameset;
+        {
+            std::lock_guard<std::mutex> lock(framesetMutex_);
+            if(latestFrameset_ == nullptr) {
+                continue;
+            }
+            currentFrameset = latestFrameset_;
+        }
+
+        win.pushFramesToView(currentFrameset);
+    }
+
+
+    win.close();
+    win.reset();
+    LOG_INFO("CVWindow win is stoped");
+}
+
+std::shared_ptr<ob::ColorFrame> OrbbecCameraManager::getCurrentColorFrame() {
+    std::shared_ptr<ob::ColorFrame> colorFrame;
+    {
+        std::lock_guard<std::mutex> lock(framesetMutex_);
+        if(latestFrameset_) {
+        LOG_TRACE("ColorFrame is captured");
+        colorFrame = latestFrameset_->colorFrame();
+    }
+
+        ob::FormatConvertFilter formatConverFilter;
+        if (colorFrame->format() != OB_FORMAT_RGB) {
+            switch (colorFrame->format()) {
+            case OB_FORMAT_MJPG:
+                formatConverFilter.setFormatConvertType(FORMAT_MJPG_TO_RGB888);
+                LOG_TRACE("set FORMAT_MJPG_TO_RGB888");
+                break;
+            case OB_FORMAT_UYVY:
+                formatConverFilter.setFormatConvertType(FORMAT_UYVY_TO_RGB888);
+                // LOG_TRACE("set FORMAT_UYVY_TO_RGB888");
+                break;
+            case OB_FORMAT_YUYV:
+                formatConverFilter.setFormatConvertType(FORMAT_YUYV_TO_RGB888);
+                // LOG_TRACE("set FORMAT_YUYV_TO_RGB888");
+                break;
+            default:
+                LOG_FATAL("Color format is not support");
+                break;
+            }
+            if(!colorFrame){
+                LOG_WARNING("colorFrame is nullptr");
+            }
+            // auto t1 = std::chrono::high_resolution_clock::now();
+            // nvtxRangePushA("Orbbec FormatConvert");
+            nvtxRangePushA("Orbbec FormatConvert");
+            //! this is NOT a GPU process, Amazing
+            colorFrame = formatConverFilter.process(colorFrame)->as<ob::ColorFrame>();
+
+            nvtxRangePop();
+            // auto t2 = std::chrono::high_resolution_clock::now();
+            // LOG_WARNING("FormatConvert duration = ", std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count());
+            
+            LOG_TRACE("H E R E");
+        }
+        // formatConverFilter.setFormatConvertType(FORMAT_RGB888_TO_BGR);
+        // LOG_INFO("H E R E");
+        // colorFrame = formatConverFilter.process(colorFrame)->as<ob::ColorFrame>();
+        // LOG_INFO("H E R E");
+        // cv::Mat colorMat = cv::Mat(colorFrame->height(), colorFrame->width(),
+        //                            CV_8UC3, colorFrame->data());
+        // cv::imwrite("colorMat.jpg", colorMat);
+        return colorFrame;
+    }
+    LOG_TRACE("ColorFrame is nullptr");
+    return nullptr;
+}
+
+std::shared_ptr<ob::DepthFrame> OrbbecCameraManager::getCurrentDepthFrame() {
+    std::lock_guard<std::mutex> lock(framesetMutex_);
+    if(latestFrameset_) {
+        LOG_TRACE("DepthFrame is captured");
+        return latestFrameset_->depthFrame();
+    }
+    LOG_TRACE("DepthFrame is nullptr");
+    return nullptr;
+}
+
+std::vector<float> OrbbecCameraManager::getColorParam() {
+    return colorParam_;
+}
+
+std::pair<cv::Mat, cv::Mat> OrbbecCameraManager::getCurrentFrameMat() {
+    std::lock_guard<std::mutex> lock(framesetMutex_);
+    if(!latestFrameset_) {
+        throw std::runtime_error("NO Frameset Available");
+    }
+
+    LOG_TRACE("getCurrentFrameMat() is starting...");
+
+    auto colorMat = colorFrameToMat(latestFrameset_->colorFrame());
+    auto depthMat = depthFrameToMat(latestFrameset_->depthFrame());
+
+    return std::make_pair(colorMat, depthMat);
+}
+
+static std::atomic<int> frameCount{0};
+bool OrbbecCameraManager::startPipeline() {
+    try {
+        //! ----------------------------------------------------------------------
+        pipeline_->start(config_, [this](std::shared_ptr<ob::FrameSet> output) {
+            std::lock_guard<std::mutex> lock(framesetMutex_);
+            
+            latestFrameset_ = output;
+            // LOG_DEBUG("Frame updated count: ", frameCount++);
+        });
+        //! ----------------------------------------------------------------------
+        auto camera_param = pipeline_->getCameraParam();
+        std::cout << "fx: " << camera_param.rgbIntrinsic.fx << "  fy: " 
+			<< camera_param.rgbIntrinsic.fy << "  cx:" << camera_param.rgbIntrinsic.cx
+            << "  cy: " << camera_param.rgbIntrinsic.cy << std::endl;
+			
+        std::cout << "k1: " << camera_param.rgbDistortion.k1 << " k2: " 
+			<< camera_param.rgbDistortion.k2 << " p1: " << camera_param.rgbDistortion.p1 
+			<<" p2: " << camera_param.rgbDistortion.p2 << " k3: " 
+			<< camera_param.rgbDistortion.k3 << " k4: " << camera_param.rgbDistortion.k4 
+			<<" k5: " << camera_param.rgbDistortion.k5 << " k6: " << camera_param.rgbDistortion.k6
+			<< std::endl;
+
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "Failed to start pipeline: " << e.what() << std::endl;
+        LOG_ERROR("Failed to start pipeline: ", e.what());
+		
+        return false;
+    }
+}
+
+OrbbecCameraManager::~OrbbecCameraManager() {
+    stopDisplay();
+    stopPipeline();
+}
+
+/* 硬件对齐公式，详见OrbbecSDK示例--hw_d2c_align */
+bool OrbbecCameraManager::checkIfSupportHWD2CAlign(std::shared_ptr<ob::Pipeline> pipeline,
+                                                   std::shared_ptr<ob::StreamProfile> colorStreamProfile,
+                                                   std::shared_ptr<ob::StreamProfile> depthStreamProfile) {
+
+    auto hwD2CSupportedDepthStreamProfiles = pipeline->getD2CDepthProfileList(colorStreamProfile, ALIGN_D2C_HW_MODE);
+    if(hwD2CSupportedDepthStreamProfiles->count() == 0) {
+        return false;
+    }
+
+    // Iterate through the supported depth stream profiles and check if there is a match with the given depth stream profile
+    auto depthVsp = depthStreamProfile->as<ob::VideoStreamProfile>();
+    auto count    = hwD2CSupportedDepthStreamProfiles->getCount();
+    for(uint32_t i = 0; i < count; i++) {
+        auto sp  = hwD2CSupportedDepthStreamProfiles->getProfile(i);
+        auto vsp = sp->as<ob::VideoStreamProfile>();
+        if(vsp->getWidth() == depthVsp->getWidth() && vsp->getHeight() == depthVsp->getHeight()
+			&& vsp->getFormat() == depthVsp->getFormat() && vsp->getFps() == depthVsp->getFps()) {
+            // Found a matching depth stream profile, 
+			// it is means the given stream profiles support hardware depth-to-color alignment
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 硬件对齐公式，详见OrbbecSDK示例--hw_d2c_align */                              
+std::shared_ptr<ob::Config> OrbbecCameraManager::createHwD2CAlignConfig(std::shared_ptr<ob::Pipeline> pipeline) {
+    auto coloStreamProfiles  = pipeline->getStreamProfileList(OB_SENSOR_COLOR);
+    auto depthStreamProfiles = pipeline->getStreamProfileList(OB_SENSOR_DEPTH);
+
+    // Iterate through all color and depth stream profiles to find a match for hardware depth-to-color alignment
+    auto colorSpCount = coloStreamProfiles->getCount();
+    auto depthSpCount = depthStreamProfiles->getCount();
+    for(uint32_t i = 0; i < colorSpCount; i++) {
+        auto colorProfile = coloStreamProfiles->getProfile(i);
+        auto colorVsp     = colorProfile->as<ob::VideoStreamProfile>();
+        for(uint32_t j = 0; j < depthSpCount; j++) {
+            auto depthProfile = depthStreamProfiles->getProfile(j);
+            auto depthVsp     = depthProfile->as<ob::VideoStreamProfile>();
+
+            // make sure the color and depth stream have the same fps, due to some models may not support different fps
+            if(colorVsp->getFps() != depthVsp->getFps()) {
+                continue;
+            }
+
+            // Check if the given stream profiles support hardware depth-to-color alignment
+            if(checkIfSupportHWD2CAlign(pipeline, colorProfile, depthProfile)) {
+                // If support, create a config for hardware depth-to-color alignment
+                auto hwD2CAlignConfig = std::make_shared<ob::Config>();
+                hwD2CAlignConfig->enableStream(colorProfile);                                                     // enable color stream
+                hwD2CAlignConfig->enableStream(depthProfile);                                                     // enable depth stream
+                hwD2CAlignConfig->setAlignMode(ALIGN_D2C_HW_MODE);                                                // enable hardware depth-to-color alignment
+                hwD2CAlignConfig->setFrameAggregateOutputMode(OB_FRAME_AGGREGATE_OUTPUT_ALL_TYPE_FRAME_REQUIRE);  // output frameset with all types of frames
+                return hwD2CAlignConfig;
+            }
+        }
+    }
+    return nullptr;    
+}
+
+
+bool OrbbecCameraManager::initialize() {
+    try {
+        // setupDeviceCallback();
+
+        /* 相机初始化公式 */
+        // initialize the context
+        ctx_ = std::make_shared<ob::Context> ();
+
+        auto deviceList = ctx_->queryDeviceList();
+        auto device = deviceList->getDevice(0);
+
+        // Enable the piptline to use frame sync
+        pipeline_ = std::make_unique<ob::Pipeline>();
+        pipeline_ -> enableFrameSync();
+        LOG_TRACE("Camera pipeline(enableFrameSync) is initialized");
+
+        // config_ = std::make_shared<ob::Config>();
+        //!-------------------------------------------
+        config_ = createHwD2CAlignConfig(pipeline_);
+        if(config_ == nullptr) {
+            LOG_ERROR("Failed to create hardware depth-to-color alignment config");
+            throw std::runtime_error("Failed to create hardware D2C alignment config");
+        }
+        LOG_TRACE("Camera config is initialized");
+        //!-------------------------------------------
+
+        colorParam_.emplace_back(pipeline_->getCameraParam().rgbIntrinsic.fx);
+        colorParam_.emplace_back(pipeline_->getCameraParam().rgbIntrinsic.fy);
+        colorParam_.emplace_back(pipeline_->getCameraParam().rgbIntrinsic.cx);
+        colorParam_.emplace_back(pipeline_->getCameraParam().rgbIntrinsic.cy);
+
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "initialization failed: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+void OrbbecCameraManager::setDeviceChangeCallback(
+    std::function<void(bool added, const std::string& uid)> callback) {
+    deviceChangeCallback_ = callback;
+}
+
+void OrbbecCameraManager::setupDeviceCallback() {
+    ctx_->setDeviceChangedCallback([this](std::shared_ptr<ob::DeviceList> removedList, 
+                                          std::shared_ptr<ob::DeviceList> addedList) {
+
+        for(uint32_t i = 0; i < removedList->getCount(); i++) {
+            if(deviceChangeCallback_) {
+                deviceChangeCallback_(false, removedList->getUid(i));
+            }
+        }
+
+
+        for(uint32_t i = 0; i < addedList->getCount(); i++) {
+            if(deviceChangeCallback_) {
+                deviceChangeCallback_(true, addedList->getUid(i));
+            }
+        }
+    });
+}
+
+cv::Mat OrbbecCameraManager::colorFrameToMat(std::shared_ptr<ob::ColorFrame> colorFrame) {
+    if(!colorFrame) {
+        LOG_ERROR("colorFrame is nullptr");
+        return cv::Mat();
+    }
+    LOG_TRACE("colorFrame to Mat is starting...");
+
+    ob::FormatConvertFilter formatConverFilter;
+    if (colorFrame->format() != OB_FORMAT_RGB) {
+        switch (colorFrame->format()) {
+        case OB_FORMAT_MJPG:
+            formatConverFilter.setFormatConvertType(FORMAT_MJPG_TO_RGB888);
+            // LOG_INFO("set FORMAT_MJPG_TO_RGB888");
+            break;
+        case OB_FORMAT_UYVY:
+            formatConverFilter.setFormatConvertType(FORMAT_UYVY_TO_RGB888);
+            // LOG_INFO("set FORMAT_UYVY_TO_RGB888");
+            break;
+        case OB_FORMAT_YUYV:
+            formatConverFilter.setFormatConvertType(FORMAT_YUYV_TO_RGB888);
+            // LOG_INFO("set FORMAT_YUYV_TO_RGB888");
+            break;
+        default:
+            LOG_FATAL("Color format is not support");
+            break;
+        }
+        if(!colorFrame){
+            LOG_WARNING("colorFrame is nullptr");
+        }
+        colorFrame = formatConverFilter.process(colorFrame)->as<ob::ColorFrame>();
+        // if(!colorFrame){
+        //     LOG_INFO("colorFrame is nullptr");
+        // }
+        LOG_TRACE("H E R E");
+    }
+    formatConverFilter.setFormatConvertType(FORMAT_RGB888_TO_BGR);
+    // LOG_INFO("H E R E");
+    colorFrame = formatConverFilter.process(colorFrame)->as<ob::ColorFrame>();
+
+    LOG_TRACE("colorFrame to Mat is continue...");
+
+    cv::Mat colorMat = cv::Mat(colorFrame->height(), colorFrame->width(),
+                     CV_8UC3, colorFrame->data()).clone();   
+    
+    return colorMat;
+}
+
+cv::Mat OrbbecCameraManager::depthFrameToMat(std::shared_ptr<ob::DepthFrame> depthFrame) {
+    if (!depthFrame) {
+        LOG_ERROR("depthFrame is nullptr");
+        return cv::Mat();
+    }
+
+    LOG_TRACE("depthFrame to Mat is starting...");
+
+
+    cv::Mat depthMat = cv::Mat(depthFrame->height(), depthFrame->width(),
+                               CV_16UC1, depthFrame->data()).clone();
+    
+    return depthMat;
+}
+
+void OrbbecCameraManager::stopPipeline() {
+    if(pipeline_) {
+        pipeline_->stop();
+    }
+}

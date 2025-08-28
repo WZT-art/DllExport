@@ -1,0 +1,90 @@
+#pragma once
+#include <libobsensor/ObSensor.hpp>
+#include "OrbbecUtils.hpp"
+#include "OrbbecUtils_opencv.hpp"
+#include <opencv2/opencv.hpp>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <thread>
+#include <functional>
+
+
+class OrbbecCameraManager {
+public:
+    OrbbecCameraManager() = default;
+    ~OrbbecCameraManager();
+
+    void getOrbbecSDKVersion();
+
+    // 初始化SDK和设备监听
+    bool initialize();
+
+    // 注册设备变更回调
+    void setDeviceChangeCallback(std::function<void(bool added, const std::string& uid)> callback);
+
+    // 开始管道
+    bool startPipeline();
+
+    // 停止管道
+    void stopPipeline();
+
+    // 启动显示窗口
+    void startDisplay();
+
+    // 停止显示
+    void stopDisplay();
+
+    // 获取当前彩色帧
+    std::shared_ptr<ob::ColorFrame> getCurrentColorFrame();
+
+    // 获取当前深度帧
+    std::shared_ptr<ob::DepthFrame> getCurrentDepthFrame();
+
+    // 获取彩色Mat与深度Mat
+    std::pair<cv::Mat, cv::Mat> getCurrentFrameMat();
+
+    // 获取彩色相机内参
+    std::vector<float> getColorParam();
+
+private:
+    // 设备上下文
+    std::shared_ptr<ob::Context> ctx_;
+    
+    // 管道
+    std::shared_ptr<ob::Pipeline> pipeline_;
+    
+    // 配置
+    std::shared_ptr<ob::Config> config_;
+    
+    // 设备变更回调函数
+    std::function<void(bool added, const std::string& uid)> deviceChangeCallback_;
+    
+    // 最新帧集合
+    std::shared_ptr<ob::FrameSet> latestFrameset_;
+    cv::Mat latestColorMat_, latestDepthMat_;
+    
+    // 帧集合互斥锁
+    std::mutex framesetMutex_;
+
+    //彩色相机内参
+    std::vector<float> colorParam_;
+
+    // 显示窗口相关
+    // std::unique_ptr<ob_smpl::CVWindow> window_;
+    std::atomic<bool> isDisplayRunning_;
+    std::thread displayThread_;
+    
+    void setupDeviceCallback();
+    void displayLoop();
+
+    // 仅彩色图转换帧为cv::Mat格式, 因为彩色图需要额外的格式转换
+    cv::Mat colorFrameToMat(std::shared_ptr<ob::ColorFrame> frame);
+    cv::Mat depthFrameToMat(std::shared_ptr<ob::DepthFrame> depthFrame);
+
+    // 启用硬件级帧同步
+    std::shared_ptr<ob::Config> createHwD2CAlignConfig(std::shared_ptr<ob::Pipeline> pipeline);
+    bool checkIfSupportHWD2CAlign(std::shared_ptr<ob::Pipeline> pipeline,
+                                  std::shared_ptr<ob::StreamProfile>colorStreamProfile,
+                                  std::shared_ptr<ob::StreamProfile>depthStreamProfile);
+};
